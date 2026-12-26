@@ -1,12 +1,12 @@
 # LLDB Hot Reload for C++
 
-Edit code while debugging and see changes immediately without a restart.
+Edit code while debugging and run the new code without restarting. The process keeps its heap, globals and open files.
 
 ## Quick Start
 
 Download hotreload.py:
 ```
-curl -O  https://raw.githubusercontent.com/cs01/lldbhotreload/main/src/hotreload.py
+curl -O https://raw.githubusercontent.com/cs01/lldbhotreload/main/src/hotreload.py
 ```
 
 ```bash
@@ -20,182 +20,78 @@ $ lldb ./your_program
 (lldb) continue
 ```
 
-You can also add `command script import /path/to/hotreload.py` to your `~/.lldbinit` so the `hotreload` command is always available.
-
-Changes apply immediately!
-
-## Examples
-
-See [examples/](examples/) for complete working demos:
-- **[simple/](examples/simple/)** - Basic single-file hot reload
-- **[inter-file-deps/](examples/inter-file-deps/)** - Hot reload functions calling other files
+Add `command script import /path/to/hotreload.py` to your `~/.lldbinit` to always have the `hotreload` command.
 
 ## Requirements
 
 - Linux, x86_64 or arm64
 - LLDB
-- Clang (the program and the reloaded code are both built with `clang++`)
+- A program built with debug info, without optimization, and with its symbols exported:
 
 ```bash
-# When building your program:
-clang++ -rdynamic -g -O0 main.cpp utils.cpp -o myapp
+clang++ -g -O0 -rdynamic main.cpp utils.cpp -o myapp
 ```
 
-The `-rdynamic` flag exports symbols so hot-reloaded code can find functions from your original binary.
+`-rdynamic` lets the reloaded code use the functions and globals of the running program.
 
-## API
+## `hotreload <file> [flags...]`
 
-### `hotreload <path> [flags...]`
-Recompile and patch all functions in a source file.
+Recompiles one source file and replaces every function it defines.
 
 ```bash
 hotreload your_file.cpp
-hotreload src/math.cpp -std=c++20 -I./include
-hotreload lib/utils.cpp -O2 -DDEBUG
+hotreload src/math.cpp -DDEBUG -I./include
 ```
 
 Where compiler flags come from:
-1. compile_commands.json - found by searching up from the current directory and from the source file's directory
-2. Default flags - `clang++ -std=c++17 -O0 -g` if no entry is found
+1. `compile_commands.json`, found by searching up from the current directory and from the source file's directory
+2. `clang++ -std=c++17 -g -O0` if there is no entry for the file
 3. Flags on the command line are added after those, so they override
 
-## What Works
-- Free functions (functions not inside classes) with standard return types (`int`, `float`, `double`, `void`)
-- Pointers and references
-- STL types like `std::vector`, `std::string`
+## What works
 
-## What Doesn't Work
+| | |
+|---|---|
+| Free functions, overloads, namespaces | yes |
+| Class methods, constructors, virtual and static methods | yes |
+| `static` functions and anonymous namespaces | yes |
+| Templates defined in the file | yes, for the instantiations the file uses |
+| Inline functions and templates in a header you edited | yes, for the copies the reloaded file uses |
+| New helper functions added to the file | yes |
+| A function that is on the call stack | yes: the running call finishes on the old code, the next call runs the new code |
+| Reloading the same file again and again | yes |
+| Breakpoints by name or by `file:line` | yes: they move to the new code |
 
-* On-stack functions: Functions currently on the call stack cannot be patched. Set a breakpoint outside the function to reload it.
-* Class Methods
-* Templates
-* Function signature changes
+## What doesn't
 
-Compilation errors will show if you try to hot reload any of the above.
+- **Changed signatures.** A function whose parameters changed is a new function. Callers in other files still call the old one until they are reloaded or rebuilt.
+- **Changed data layouts.** Adding a field to a struct does not change objects that already exist.
+- **Static data in the reloaded file.** `static` variables, including function-local ones, start over in the new code. Global variables with external linkage keep their values, but one with a constructor is constructed again when the file is reloaded.
+- **`main`**, and code the compiler inlined into other files (build with `-O0`).
+- **Header templates used only by other files.** Reload a file that uses them.
 
-## Example session
-```
-hotreload example.cpp
-Hot reloading: example.cpp
-  Found 1 functions: ['addOne(int)']
-  Compiling .so...
-  → (int)dlclose((void*)0x417300)
-  → dlclose() succeeded
-  → g++ -std=c++17 -g -O0 -fPIC -shared -o /tmp/lldb_hotreload/hotreload_example_de7d20e4.so /tmp/lldb_hotreload/hotreload_example_de7d20e4.cpp
-  Compiled to /tmp/lldb_hotreload/hotreload_example_de7d20e4.so
-  → (void*)dlopen("/tmp/lldb_hotreload/hotreload_example_de7d20e4.so", 2 | 256)
-  → dlopen() returned handle 0x417300
-  → LLDB auto-detected module: hotreload_example_de7d20e4.so
-  Processing addOne(int) @ 0x401176
-  → ((void*(*)())dlsym((void*)0x417300, "__addOne_hotreload_de7d20e4_ptr"))())
-  → Resolved addOne(int) to 0x7ffff7fb5169
-  Re-patching addOne(int): 0x401176 → 0x7ffff7fb5169
-  → WriteMemory(0x401176, 21 bytes)
-     [48 b8 69 51 fb f7 ff 7f 00 00 ff e0] + 9 NOPs
-     Disassembly: movabsq $0x7ffff7fb5169, %rax; jmp *%rax; nop×9
-  Deleted 1 old breakpoint(s) from previous hot reloads
-✓ Patched 1/1 functions
-  Auto-breakpoint: addOne(int) at hotreload_example_de7d20e4.cpp:23 (addr 0x7ffff7fb5169)
-============================================================
-  ✓ Created 1 auto-breakpoint(s) in hot-reloaded code
-  Next 'continue' will hit breakpoints in new code!
-  Manual breakpoints: b /tmp/lldb_hotreload/hotreload_example_de7d20e4.cpp:<line>
-============================================================
-```
+## How it works
 
-## How It Works
+1. **Compile.** The file is compiled, unchanged, with the flags of your build plus `-fPIC`, and linked into a shared library.
+2. **Load.** lldb's expression evaluator calls `dlopen()` inside the stopped process.
+3. **Match.** Every function in the new library is matched by mangled name to the copies already in the process. The mangled name carries the class, namespace, parameter types and template arguments, so no source parsing is needed.
+4. **Patch.** The first bytes of each old function are overwritten with a jump to the new one:
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ 1. Edit code.cpp and save                                      │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 2. (lldb) hotreload code.cpp                                    │
-│    → Compile to code_hash123.so with renamed functions          │
-│    → dlopen() loads .so into running process                    │
-│    → dlsym() finds new function addresses                       │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 3. Patch original function with JMP to new code                 │
-│                                                                 │
-│    Original (0x1000):        After patch:                       │
-│    ┌──────────────┐          ┌──────────────┐                  │
-│    │ push rbp     │          │ jmp 0x7f...  │─┐                │
-│    │ mov rbp, rsp │          │ nop nop ...  │ │                │
-│    │ ...          │          │ ...          │ │                │
-│    └──────────────┘          └──────────────┘ │                │
-│                                                │                │
-│    New code (0x7f...):                         │                │
-│    ┌──────────────┐          ◀────────────────┘                │
-│    │ push rbp     │                                             │
-│    │ mov rbp, rsp │                                             │
-│    │ NEW CODE!    │                                             │
-│    │ ret          │                                             │
-│    └──────────────┘                                             │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 4. (lldb) continue                                              │
-│    → Calls to old address execute new code                      │
-│    → Breakpoints auto-updated to new code                       │
-└─────────────────────────────────────────────────────────────────┘
+x86_64:  movabsq $new, %rax ; jmp *%rax        (12 bytes)
+arm64:   ldr x16, #8 ; br x16 ; .quad new      (16 bytes)
 ```
 
-We load new code via `dlopen()`, then overwrite the old function's first bytes with a JMP instruction. Callers never know — they jump to the old address, hit the JMP, and bounce to the new implementation.
+Every existing caller, vtable and stored function pointer still points at the old address and lands in the new code. Only those first bytes change, which is why a call already in progress can finish normally.
 
-### Background
-On x86-64 Linux, functions are just sequences of machine code at memory addresses. When you call a function, the CPU jumps to that address and executes. The `dlopen()` API allows a running process to load new shared libraries at runtime.
+Libraries from earlier reloads stay loaded, and their functions are patched to jump to the newest code too.
 
-Why LLDB? LLDB's JIT expression evaluator (`frame.EvaluateExpression()`) makes this possible. It lets us execute arbitrary C code (like `dlopen()`, `dlsym()`) inside the debugged process without manually injecting shellcode. LLDB also provides access to DWARF debug info, process memory (`WriteMemory()`), and stack introspection.
+## Tests
 
-### 1. DWARF Analysis
-Uses LLDB's debug information to discover all functions compiled from the source file.
+`tests/run.sh` runs each case in `tests/cases` in a real lldb session: build, stop, edit, `hotreload`, continue, compare the program's output. CI runs it on every push.
 
-### 2. Compilation with Function Renaming and Wrappers
-The system compiles your modified code.
+## Examples
 
-```cpp
-// Your original function (mangled name: _Z9calculatei)
-int calculate(int x) { return x * 2; }
-```
-
-**Step 1:** Rename with content hash:
-```cpp
-int calculate_hotreload_12ab34cd(int x) { return x * 2; }
-```
-
-**Step 2:** Create inline wrapper for intra-file calls:
-```cpp
-inline int calculate(int x) {
-    return calculate_hotreload_12ab34cd(x);
-}
-```
-
-**Step 3:** Add `extern "C"` pointer getter for `dlsym()`:
-```cpp
-extern "C" {
-void* __calculate_hotreload_12ab34cd_ptr() {
-    return (void*)&calculate_hotreload_12ab34cd;
-}
-}
-```
-
-C++ name mangling makes function names unpredictable. The `extern "C"` pointer getters give us predictable names for `dlsym()` lookup, while inline wrappers preserve function calls between hot-reloaded functions.
-
-### 3. Dynamic Loading
-- Calls `dlopen()` via `frame.EvaluateExpression()` to load the `.so`
-- Adds module to LLDB with `AddModule()` for debug symbols
-- Uses `dlsym()` to get the pointer-getter, then calls it for the actual address
-
-On subsequent reloads, we `dlclose()` the old .so and load a new one with a different hash, re-patching the same original address.
-
-### 4. Runtime Patching
-DWARF provides the exact memory address where each old function starts. The system writes a JMP instruction at that address using lldb's `process.WriteMemory()`, replacing the function's prologue with a trampoline to the new code.
-
-### 5. Breakpoint Refresh
-After patching, the system automatically refreshes breakpoints. It deletes old breakpoints in patched functions and recreates them at the same source lines, which LLDB resolves to the new module's addresses.
+See [examples/](examples/):
+- **[simple/](examples/simple/)**: single-file hot reload
+- **[inter-file-deps/](examples/inter-file-deps/)**: reloaded functions calling other files
