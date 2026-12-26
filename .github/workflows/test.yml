@@ -1,0 +1,15 @@
+name: test
+on:
+  push:
+  pull_request:
+jobs:
+  lldb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install lldb and clang
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lldb clang python3-lldb
+      - name: versions
+        run: lldb --version && clang++ --version && lldb -P
+      - name: hot reload under lldb
+        run: tests/run.sh
