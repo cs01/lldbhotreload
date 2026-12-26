@@ -75,6 +75,37 @@ def _elf_object_sizes(path: Path) -> Dict[str, int]:
     return sizes
 
 
+def _elf_data_relocations(path: Path) -> List[Tuple[str, int, int, int]]:
+    """(symbol, offset, type, addend) for each dynamic relocation of an ELF64 library."""
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return []
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    sections = [
+        struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)
+    ]
+    found: List[Tuple[str, int, int, int]] = []
+    for section in sections:
+        if section[1] != 4:  # SHT_RELA
+            continue
+        symbols = sections[section[6]]
+        if symbols[1] != 11:  # SHT_DYNSYM
+            continue
+        names_at = sections[symbols[6]][4]
+        for at in range(section[4], section[4] + section[5], 24):
+            offset, info, addend = struct.unpack_from("<QQq", data, at)
+            (name_at,) = struct.unpack_from("<I", data, symbols[4] + (info >> 32) * 24)
+            start = names_at + name_at
+            name = data[start : data.index(b"\0", start)].decode()
+            found.append((name, offset, info & 0xFFFFFFFF, addend))
+    return found
+
+
+# Relocations that store a symbol's address: GLOB_DAT and the plain 64-bit one,
+# for x86-64 (6, 1) and arm64 (1025, 257).
+_ADDRESS_RELOCATIONS = {"x86_64": (6, 1), "aarch64": (1025, 257)}
+
 _SKIPPED_PREFIXES = ("__cxx_global_var_init", "_GLOBAL__", "__cxx_global_array_dtor")
 
 
@@ -94,6 +125,8 @@ class FileHotReload:
         self.cache_dir.mkdir(exist_ok=True)
         # Variables the last compile defined that had no storage in the process yet.
         self.fresh_data: List[str] = []
+        # Placeholder symbol in the last compiled library -> address of the old storage.
+        self.kept_data: Dict[str, int] = {}
 
     def log(self, message: str) -> None:
         self.result.AppendMessage(message)
@@ -218,6 +251,7 @@ class FileHotReload:
         objects: List[str] = [str(obj)]
         link_flags: List[str] = []
         self.fresh_data = []
+        self.kept_data = {}
 
         ir: Path = base.with_suffix(".ll")
         if self.can_keep_data(compiler, env) and run(
@@ -229,16 +263,7 @@ class FileHotReload:
             plain: Path = base.with_suffix(".plain.o")
             if not run([compiler, "-c", *from_ir, "-o", str(plain), str(ir)]):
                 return None
-            kept = self.keep_existing_data(source_path, ir, _elf_object_sizes(plain), base)
-            if kept is not None:
-                ir, shim = kept
-                shim_obj = base.with_suffix(".shim.o")
-                if not run([compiler, "-c", "-o", str(shim_obj), str(shim)]):
-                    return None
-                objects.append(str(shim_obj))
-                # The linker must leave the indirection through the GOT in place:
-                # the old storage is too far away for a direct reference.
-                link_flags.append("-Wl,--no-relax")
+            ir = self.keep_existing_data(source_path, ir, _elf_object_sizes(plain), base)
             if not run([compiler, "-c", *from_ir, "-o", str(obj), str(ir)]):
                 return None
         else:
@@ -309,13 +334,14 @@ class FileHotReload:
 
     def keep_existing_data(
         self, source_path: Path, ir: Path, sizes: Dict[str, int], base: Path
-    ) -> Optional[Tuple[Path, Path]]:
+    ) -> Path:
         """Rewrite the IR so variables that already exist use their old storage.
 
-        For such a variable X the code refers to __hrN_X, which the returned
-        assembly file defines as the old address. X's own definition stays,
-        used only by the file's initializer functions: they construct that
-        spare copy and leave the live object alone.
+        For such a variable X the code refers to __hrN_X, an undefined weak
+        symbol, so every use goes through a pointer slot that bind_kept_data
+        fills with the old address after the library is loaded. X's own
+        definition stays, used only by the file's initializer functions: they
+        construct that spare copy and leave the live object alone.
         """
         lines = ir.read_text().split("\n")
         candidates: Dict[str, Tuple[bool, int]] = {}
@@ -357,7 +383,7 @@ class FileHotReload:
                     kept[name] = old[0]
                     _DATA_HOME[(str(source_path), name)] = old
         if not kept:
-            return None
+            return ir
         self.log(f"  Keeping {len(kept)} variable(s): {', '.join(sorted(kept))}")
 
         prefix = f"__hr{_GENERATION}_"
@@ -387,19 +413,41 @@ class FileHotReload:
                 out.append(reference.sub("@" + prefix + r"\1", line))
             if line == "}":
                 in_initializer = False
-        for name in kept:
-            out.append(f"@{prefix}{name} = external global i8, align {candidates[name][1]}")
+        for name, addr in kept.items():
+            out.append(f"@{prefix}{name} = extern_weak global i8, align {candidates[name][1]}")
+            self.kept_data[prefix + name] = addr
 
         new_ir = base.with_suffix(".kept.ll")
         new_ir.write_text("\n".join(out) + "\n")
-        shim = base.with_suffix(".shim.s")
-        shim.write_text(
-            "".join(
-                f".globl {prefix}{name}\n.hidden {prefix}{name}\n.set {prefix}{name}, 0x{addr:x}\n"
-                for name, addr in kept.items()
-            )
-        )
-        return (new_ir, shim)
+        return new_ir
+
+    def bind_kept_data(self, lib: Path, module: Any) -> bool:
+        """Point the loaded library's slots for kept variables at the old storage."""
+        if not self.kept_data:
+            return True
+        arch: str = (self.target.GetTriple() or "").split("-")[0]
+        wanted = _ADDRESS_RELOCATIONS.get("aarch64" if arch.startswith(("arm64", "aarch64")) else arch)
+        header: Any = module.GetObjectFileHeaderAddress()
+        slide: int = header.GetLoadAddress(self.target) - header.GetFileAddress()
+        bound: Dict[str, bool] = {}
+        for name, offset, kind, addend in _elf_data_relocations(lib):
+            if name not in self.kept_data:
+                continue
+            if wanted is None or kind not in wanted:
+                self.log(f"✗ {name}: relocation type {kind} is not handled")
+                return False
+            error: Any = lldb.SBError()
+            value = struct.pack("<Q", (self.kept_data[name] + addend) & 0xFFFFFFFFFFFFFFFF)
+            self.process.WriteMemory(slide + offset, value, error)
+            if not error.Success():
+                self.log(f"✗ {name}: could not write its slot: {error.GetCString()}")
+                return False
+            bound[name] = True
+        missing = [name for name in self.kept_data if name not in bound]
+        if missing:
+            self.log(f"✗ No slot found for: {', '.join(missing)}")
+            return False
+        return True
 
     # ---- the process -----------------------------------------------------
 
@@ -674,6 +722,11 @@ class FileHotReload:
 
         new_module: Any = self.load_shared_library(lib)
         if new_module is None:
+            return (0, 0)
+
+        # Until this is done the new code would see null for every kept variable,
+        # so nothing may jump to it.
+        if not self.bind_kept_data(lib, new_module):
             return (0, 0)
 
         # A variable that is new in this reload lives in this library from now on.
