@@ -50,13 +50,57 @@ def breakpoint_callback(frame: Any, bp_loc: Any, dict: Dict[str, Any]) -> bool:
 
     module_name = module.GetFileSpec().GetFilename()
 
-    # If this breakpoint is in a hotreload module, allow it (stop execution)
+    # LLDB stops at a breakpoint unless its callback returns False.
     if module_name.startswith("hotreload_"):
-        return False  # Stop here - this is the new code we want to debug
+        return True  # new code: stop
 
-    # If this breakpoint is in the original binary (the trampoline), skip it
-    # Return True to continue execution - we don't want to stop at the trampoline!
-    return True  # Continue - don't stop at old code/trampoline
+    # The original function is now only a trampoline: don't stop there.
+    return False
+
+
+def _base_name(name: str) -> str:
+    return name.split("(")[0]
+
+
+def _param_names(params: str) -> List[str]:
+    """Names from a parameter list, e.g. "const std::map<int, int> &m, char *s = 0"."""
+    parts: List[str] = []
+    depth = 0
+    current = ""
+    for ch in params:
+        if ch in "<([{":
+            depth += 1
+        elif ch in ">)]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += ch
+    parts.append(current)
+
+    names: List[str] = []
+    for part in parts:
+        part = part.split("=")[0].strip()
+        if not part or part == "void":
+            continue
+        match = re.search(r"(\w+)\s*(\[[^\]]*\])*$", part)
+        if match:
+            names.append(match.group(1))
+    return names
+
+
+def _is_clang(compiler: str) -> bool:
+    if re.fullmatch(r"clang\+\+(-\d+)?", Path(compiler).name):
+        return True
+    # "c++" and wrapper names: ask the compiler what it is.
+    try:
+        out = subprocess.run(
+            [compiler, "--version"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "clang" in (out.stdout + out.stderr).lower()
 
 
 class FileHotReload:
@@ -74,35 +118,63 @@ class FileHotReload:
         self.result.AppendMessage(message)
 
     def load_compile_commands(self, source_file: str | Path) -> Optional[List[str]]:
-        source_name: str = Path(source_file).resolve().name
-        current: Path = Path.cwd()
+        source_path: Path = Path(source_file).resolve()
 
-        for _ in range(5):
-            compile_commands: Path = current / "compile_commands.json"
-            if compile_commands.exists():
-                try:
-                    with open(compile_commands) as f:
-                        for entry in json.load(f):
-                            if Path(entry.get("file", "")).name == source_name:
-                                # Prefer "arguments" (array, more precise) over "command" (string)
-                                if "arguments" in entry:
-                                    parts: List[str] = entry["arguments"]
-                                    if parts:
-                                        return parts
-                                # Fall back to "command" if "arguments" not present
-                                # Use shlex.split() to properly handle shell quoting
-                                command_str: str = entry.get("command", "")
-                                if command_str:
-                                    parts: List[str] = shlex.split(command_str)
-                                    if parts:
-                                        return parts
-                except (json.JSONDecodeError, KeyError, IOError):
-                    pass
-            parent: Path = current.parent
-            if parent == current:
-                break
-            current = parent
+        def entry_args(entry: Dict[str, Any]) -> Optional[List[str]]:
+            # "arguments" is exact; "command" is a shell string.
+            parts: List[str] = entry.get("arguments") or shlex.split(
+                entry.get("command", "")
+            )
+            return parts or None
+
+        dirs: List[Path] = []
+        for start in (Path.cwd(), source_path.parent):
+            current: Path = start
+            for _ in range(5):
+                if current not in dirs:
+                    dirs.append(current)
+                if current.parent == current:
+                    break
+                current = current.parent
+
+        for d in dirs:
+            compile_commands: Path = d / "compile_commands.json"
+            if not compile_commands.exists():
+                continue
+            try:
+                with open(compile_commands) as f:
+                    entries = json.load(f)
+            except (json.JSONDecodeError, IOError):
+                continue
+            by_name: Optional[List[str]] = None
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                file_field: str = entry.get("file", "")
+                entry_dir: Path = Path(entry.get("directory", "."))
+                if not entry_dir.is_absolute():
+                    entry_dir = d / entry_dir
+                # Two files with the same name in different directories are common,
+                # so a full path match wins over a name match.
+                if (entry_dir / file_field).resolve() == source_path:
+                    parts = entry_args(entry)
+                    if parts:
+                        return parts
+                elif by_name is None and Path(file_field).name == source_path.name:
+                    by_name = entry_args(entry)
+            if by_name:
+                return by_name
         return None
+
+    def compile_flags_for(
+        self, source_file: str | Path, extra_flags: Optional[List[str]]
+    ) -> List[str]:
+        flags: Optional[List[str]] = self.load_compile_commands(source_file)
+        if flags is None:
+            self.log("  No compile_commands.json entry: using clang++ -std=c++17 -O0 -g")
+            flags = ["clang++", "-std=c++17", "-O0", "-g"]
+        # Flags given on the command line come last so they override.
+        return [*flags, *(extra_flags or [])]
 
     def find_functions_from_dwarf(
         self, source_file: str | Path
@@ -201,7 +273,9 @@ class FileHotReload:
 
         return functions
 
-    def find_all_functions_in_file(self, source_file: str | Path) -> List[str]:
+    def find_all_functions_in_file(
+        self, source_file: str | Path, compile_flags: Optional[List[str]] = None
+    ) -> List[str]:
         """
         Find all functions in a source file that can be hot reloaded.
         Uses clang AST dump for accurate, bulletproof parsing.
@@ -209,12 +283,8 @@ class FileHotReload:
         """
         source_path = Path(source_file).resolve()
 
-        # Get compiler flags
-        compile_flags = self.load_compile_commands(source_path)
         if not compile_flags:
-            raise RuntimeError(
-                f"No compile_commands.json found for {source_path}. AST analysis requires compilation database."
-            )
+            compile_flags = self.compile_flags_for(source_path, None)
 
         # Extract the real compiler from compilation database
         # Some build systems use wrapper scripts that pass the real compiler via --cc=
@@ -228,7 +298,7 @@ class FileHotReload:
             compiler = compile_flags[0]
 
         # Require clang++ compiler
-        if not compiler.endswith("clang++"):
+        if not _is_clang(compiler):
             raise RuntimeError(
                 f"Compiler must be clang++, but got: {compiler}. Hot reloading requires clang for AST parsing."
             )
@@ -337,8 +407,9 @@ class FileHotReload:
                 if func_name.startswith("__"):
                     continue
 
-                # Skip template instantiations (have < in signature)
-                if "<" in signature:
+                # Templates are FunctionTemplateDecl, so they never get here; a "<"
+                # in the signature is only a type such as std::vector<int>.
+                if "explicit_specialization" in line:
                     continue
 
                 # Skip class methods (have :: in name)
@@ -373,11 +444,7 @@ class FileHotReload:
     ) -> Optional[Tuple[Path, Dict[str, int]]]:
 
         if compile_flags is None:
-            compile_flags = self.load_compile_commands(source_file)
-            if compile_flags is None:
-                raise RuntimeError(
-                    f"No compile_commands.json found for {source_file}. Hot reloading requires a compilation database."
-                )
+            compile_flags = self.compile_flags_for(source_file, None)
 
         source_path: Path = Path(source_file).resolve()
         with open(source_path, "rb") as f:
@@ -391,105 +458,65 @@ class FileHotReload:
 
         # Use provided functions list or discover them via AST
         if functions_to_compile is None:
-            functions: List[str] = self.find_all_functions_in_file(source_path)
+            functions: List[str] = self.find_all_functions_in_file(
+                source_path, compile_flags
+            )
         else:
             functions: List[str] = functions_to_compile
 
-        modified_content = original_content
+        # Each definition "RET name(PARAMS) {" becomes, at the same place:
+        #   RET name_hotreload_HASH(PARAMS);                  (declaration)
+        #   inline RET name(PARAMS) { return name_hotreload_HASH(args); }
+        #   RET name_hotreload_HASH(PARAMS) {                 (the new body)
+        # The wrapper keeps calls inside this file going to the new code. It sits
+        # at the definition, not at the top of the file, so the types in the
+        # signature are already declared there.
+        edits: List[Tuple[int, int, str]] = []
+        renamed: List[str] = []
         for func_name in functions:
-            pattern: str = (
-                rf"\b(\w+(?:\s*<[^>]+>)?(?:\s*::\s*\w+)*)\s+({re.escape(func_name)})\s*\(([^)]*)\)\s*({{)"
+            pattern = re.compile(
+                rf"^([^\n;{{}}()#]*?[\w>*&\]])\s*\b({re.escape(func_name)})\s*\(([^)]*)\)\s*{{",
+                re.MULTILINE,
             )
-
-            def rename_func(match):
-                return_type = match.group(1)
-                old_name = match.group(2)
+            found = False
+            for match in pattern.finditer(original_content):
+                return_type = match.group(1).strip()
                 params = match.group(3)
-                opening_brace = match.group(4)
-                new_name = f"{old_name}_hotreload_{content_hash}"
-                return f"{return_type} {new_name}({params}) {opening_brace}"
+                new_name = f"{func_name}_hotreload_{content_hash}"
+                line_no = original_content.count("\n", 0, match.start()) + 1
+                args = ", ".join(_param_names(params))
+                text = (
+                    f"{return_type} {new_name}({params});\n"
+                    f"inline {return_type} {func_name}({params}) "
+                    f"{{ return {new_name}({args}); }}\n"
+                    # Keep the debugger's line numbers those of the original file.
+                    f'#line {line_no} "{source_path}"\n'
+                    f"{return_type} {new_name}({params}) {{"
+                )
+                edits.append((match.start(), match.end(), text))
+                found = True
+            if found:
+                renamed.append(func_name)
+            else:
+                self.log(f"  ⚠ {func_name}: definition not recognized, skipped")
+        functions = renamed
 
-            modified_content = re.sub(pattern, rename_func, modified_content)
+        modified_content = original_content
+        for start, end, text in sorted(edits, reverse=True):
+            modified_content = modified_content[:start] + text + modified_content[end:]
 
         temp_modified_cpp: Path = self.cache_dir / f"{lib_name}.cpp"
 
-        function_line_map: Dict[str, int] = {}
-        current_line = 1
-
         with open(temp_modified_cpp, "w") as f:
-            f.write(f"// AUTO-GENERATED by lldbhotreload\n")
+            f.write("// AUTO-GENERATED by lldbhotreload\n")
             f.write(f"// Source: {source_path}\n")
-            f.write(f"// \n")
-            f.write(
-                f"// This file is generated for hot-reloading. To modify and hot reload again,\n"
-            )
-            f.write(f"// edit the original file: {source_path.name}\n")
-            f.write(f"// \n")
-            f.write(
-                f"// NOTE: This file contains ALL code from the original source (including main,\n"
-            )
-            f.write(
-                f"// globals, etc.) to preserve dependencies. Only the hot-reloaded functions\n"
-            )
-            f.write(
-                f"// are actually used - they're extracted via dlsym() at runtime.\n"
-            )
-            f.write(f"// \n\n")
-            current_line += 11
-
-            f.write("// Forward declarations for renamed functions\n")
-            current_line += 1
-            for func_name in functions:
-                pattern_for_sig = rf"\b(\w+(?:\s*<[^>]+>)?(?:\s*::\s*\w+)*)\s+({re.escape(func_name)})\s*\(([^)]*)\)\s*{{"
-                match = re.search(pattern_for_sig, original_content)
-                if match:
-                    return_type = match.group(1)
-                    params = match.group(3)
-                    f.write(
-                        f"{return_type} {func_name}_hotreload_{content_hash}({params});\n"
-                    )
-                    current_line += 1
-
-            f.write("\n")
-            current_line += 1
-
-            f.write("// Inline wrappers for original function names\n")
-            current_line += 1
-            for func_name in functions:
-                pattern_for_sig = rf"\b(\w+(?:\s*<[^>]+>)?(?:\s*::\s*\w+)*)\s+({re.escape(func_name)})\s*\(([^)]*)\)\s*{{"
-                match = re.search(pattern_for_sig, original_content)
-                if match:
-                    return_type = match.group(1)
-                    params = match.group(3)
-
-                    if params.strip():
-                        param_names = [
-                            re.split(r"\s+", p.strip())[-1].rstrip("*&[]")
-                            for p in params.split(",")
-                        ]
-                        param_call = ", ".join(param_names)
-                    else:
-                        param_call = ""
-
-                    f.write(f"inline {return_type} {func_name}({params}) {{\n")
-                    f.write(
-                        f"    return {func_name}_hotreload_{content_hash}({param_call});\n"
-                    )
-                    f.write("}\n\n")
-                    current_line += 4
-
+            f.write(f"// To hot reload again, edit the original file: {source_path.name}\n")
+            f.write("//\n")
+            f.write("// This holds ALL code from the original source (including main, globals,\n")
+            f.write("// etc.) to preserve dependencies. Only the hot-reloaded functions are used:\n")
+            f.write("// they are looked up with dlsym() at run time.\n")
             f.write(f'#line 1 "{source_path}"\n')
-            current_line += 1
-
-            for line in modified_content.split("\n"):
-                f.write(line + "\n")
-
-                for func_name in functions:
-                    renamed_func = f"{func_name}_hotreload_{content_hash}"
-                    if renamed_func in line and "(" in line and "{" in line:
-                        function_line_map[func_name] = current_line + 1
-
-                current_line += 1
+            f.write(modified_content)
 
             # Add extern "C" wrappers at the END that we can lookup with dlsym
             f.write('\n\nextern "C" {\n')
@@ -498,6 +525,15 @@ class FileHotReload:
                 f.write(f"    return (void*)&{func_name}_hotreload_{content_hash};\n")
                 f.write("}\n")
             f.write("}\n")
+
+        function_line_map: Dict[str, int] = {}
+        with open(temp_modified_cpp) as f:
+            for number, line in enumerate(f, 1):
+                for func_name in functions:
+                    if line.rstrip().endswith("{") and (
+                        f" {func_name}_hotreload_{content_hash}(" in line
+                    ):
+                        function_line_map[func_name] = number
 
         # Extract the real compiler from compilation database
         # Some build systems use wrapper scripts (e.g., ccache, distcc)
@@ -509,7 +545,7 @@ class FileHotReload:
                 break
 
         # Require clang++ compiler
-        if not compiler.endswith("clang++"):
+        if not _is_clang(compiler):
             raise RuntimeError(
                 f"Compiler must be clang++, but got: {compiler}. Hot reloading requires clang for compilation."
             )
@@ -567,7 +603,7 @@ class FileHotReload:
 
         # Ensure PATH includes standard compiler locations
         env = os.environ.copy()
-        env["PATH"] = "/usr/bin:/usr/local/bin:" + env.get("PATH", "")
+        env["PATH"] = env.get("PATH", "") + ":/usr/bin:/usr/local/bin"
 
         result: subprocess.CompletedProcess[str] = subprocess.run(
             cmd_compile, capture_output=True, text=True, timeout=30, env=env
@@ -585,6 +621,9 @@ class FileHotReload:
             str(temp_so),
             str(temp_obj),
         ]
+        if self.is_darwin():
+            # The library calls back into the program; those symbols resolve at dlopen.
+            cmd_link[2:2] = ["-undefined", "dynamic_lookup"]
 
         self.log(f"  → {' '.join(cmd_link)}")
 
@@ -596,6 +635,21 @@ class FileHotReload:
             return None
 
         return (temp_so, function_line_map)
+
+    def is_darwin(self) -> bool:
+        triple: str = self.target.GetTriple() or ""
+        return "apple" in triple or "darwin" in triple
+
+    def trampoline(self, new_addr: int) -> Optional[bytes]:
+        """An absolute jump to new_addr for the target's architecture."""
+        arch: str = (self.target.GetTriple() or "").split("-")[0]
+        if arch in ("x86_64", "amd64", "x86_64h"):
+            # movabsq $new_addr, %rax; jmp *%rax
+            return bytes([0x48, 0xB8]) + struct.pack("<Q", new_addr) + bytes([0xFF, 0xE0])
+        if arch.startswith(("arm64", "aarch64")):
+            # ldr x16, #8; br x16; .quad new_addr   (x16 is the call-clobbered scratch register)
+            return struct.pack("<IIQ", 0x58000050, 0xD61F0200, new_addr)
+        return None
 
     def load_shared_library(self, so_path: Path) -> int:
         thread: Any = self.process.GetSelectedThread()
@@ -611,7 +665,9 @@ class FileHotReload:
         options.SetTryAllThreads(True)
         options.SetTimeoutInMicroSeconds(5000000)
 
-        dlopen_cmd = f'(void*)dlopen("{so_path}", 2 | 256)'
+        # RTLD_NOW | RTLD_GLOBAL. RTLD_GLOBAL is 0x100 on Linux and 0x8 on macOS.
+        rtld_global: int = 8 if self.is_darwin() else 256
+        dlopen_cmd = f'(void*)dlopen("{so_path}", 2 | {rtld_global})'
         self.log(f"  → {dlopen_cmd}")
 
         result: Any = frame.EvaluateExpression(dlopen_cmd, options)
@@ -739,7 +795,7 @@ class FileHotReload:
         options.SetTryAllThreads(True)
         options.SetTimeoutInMicroSeconds(5000000)
 
-        dlsym_cmd = f'((void*(*)())dlsym((void*)0x{lib_handle:x}, "{wrapper_name}"))())'
+        dlsym_cmd = f'((void*(*)())dlsym((void*)0x{lib_handle:x}, "{wrapper_name}"))()'
         self.log(f"  → {dlsym_cmd}")
 
         result: Any = frame.EvaluateExpression(dlsym_cmd, options)
@@ -787,108 +843,64 @@ class FileHotReload:
                 frame_func: Any = frame.GetFunction()
                 if frame_func:
                     frame_func_name: str = frame_func.GetName()
-                    if (
-                        frame_func_name == function_name
-                        or function_name in frame_func_name
-                    ):
+                    # A frame inside an earlier reload of this function is in a
+                    # library that the next reload unloads.
+                    if frame_func_name == function_name or _base_name(
+                        frame_func_name
+                    ).startswith(_base_name(function_name) + "_hotreload_"):
                         return True
         return False
 
     def patch_function(
         self, old_addr: int, old_end_addr: int, new_addr: int, function_name: str
     ) -> bool:
-        TRAMPOLINE_SIZE: int = 12  # movabsq (10 bytes) + jmp *%rax (2 bytes)
+        trampoline: Optional[bytes] = self.trampoline(new_addr)
+        if trampoline is None:
+            self.log(
+                f"✗ {function_name}: unsupported architecture {self.target.GetTriple()}"
+            )
+            return False
 
-        func_size: int = (
-            old_end_addr - old_addr if old_end_addr > old_addr else TRAMPOLINE_SIZE
-        )
+        # old_end_addr is the next symbol's start, so it includes alignment padding.
+        func_size: int = old_end_addr - old_addr if old_end_addr > old_addr else 0
+        if func_size < len(trampoline):
+            # Writing anyway would overwrite the start of the next function.
+            self.log(
+                f"✗ {function_name}: {func_size} bytes, too small for a "
+                f"{len(trampoline)}-byte jump: not patched"
+            )
+            return False
 
-        # CRITICAL: Remove any breakpoints at the original function address
-        # Breakpoints can interfere with trampoline execution, causing PC to skip
-        # past the first instruction (movabsq) and jump directly to the jmp *%rax
-        breakpoints_removed = 0
+        # A breakpoint inside the old body would never be reached again, and one at
+        # the entry would sit on the jump. Disable those locations; the breakpoint
+        # itself stays, with its locations in the reloaded code.
+        disabled: int = 0
         for bp_idx in range(self.target.GetNumBreakpoints()):
             breakpoint: Any = self.target.GetBreakpointAtIndex(bp_idx)
             if not breakpoint.IsValid():
                 continue
-
             for loc_idx in range(breakpoint.GetNumLocations()):
                 location: Any = breakpoint.GetLocationAtIndex(loc_idx)
                 loc_addr: int = location.GetLoadAddress()
+                if old_addr <= loc_addr < old_addr + func_size and location.IsEnabled():
+                    location.SetEnabled(False)
+                    disabled += 1
+        if disabled:
+            self.log(f"  → Disabled {disabled} breakpoint location(s) in the old code")
 
-                # Check if this breakpoint is at or within the function being patched
-                if loc_addr >= old_addr and loc_addr < old_addr + func_size:
-                    self.log(
-                        f"  → Removing breakpoint #{breakpoint.GetID()} at 0x{loc_addr:x} (conflicts with trampoline)"
-                    )
-                    self.target.BreakpointDelete(breakpoint.GetID())
-                    breakpoints_removed += 1
-                    break  # Break inner loop since we deleted the breakpoint
+        trampoline_hex = " ".join(f"{b:02x}" for b in trampoline)
+        self.log(f"  → WriteMemory(0x{old_addr:x}, [{trampoline_hex}])")
 
-        if breakpoints_removed > 0:
-            self.log(f"  → Removed {breakpoints_removed} conflicting breakpoint(s)")
-            # Clear memory first after removing breakpoints
-            nop_clear = bytes([0x90] * TRAMPOLINE_SIZE)
-            clear_error = lldb.SBError()
-            self.process.WriteMemory(old_addr, nop_clear, clear_error)
+        error: Any = lldb.SBError()
+        self.process.WriteMemory(old_addr, trampoline, error)
+        if not error.Success():
+            self.log(f"✗ Failed to write jump for {function_name}: {error.GetCString()}")
+            return False
 
-        if func_size < TRAMPOLINE_SIZE:
-            self.log(
-                f"⚠ {function_name}: Function too small ({func_size} bytes), patching entry only"
-            )
-            trampoline = (
-                bytes([0x48, 0xB8]) + struct.pack("<Q", new_addr) + bytes([0xFF, 0xE0])
-            )
-
-            trampoline_hex = " ".join(f"{b:02x}" for b in trampoline)
-            self.log(
-                f"  → WriteMemory(0x{old_addr:x}, [{trampoline_hex}], {len(trampoline)} bytes)"
-            )
-            self.log(f"     Disassembly: movabsq $0x{new_addr:x}, %rax; jmp *%rax")
-
-            error: Any = lldb.SBError()
-            self.process.WriteMemory(old_addr, trampoline, error)
-            if not error.Success():
-                self.log(
-                    f"✗ Failed to write JMP for {function_name}: {error.GetCString()}"
-                )
-                return False
-        else:
-            trampoline = (
-                bytes([0x48, 0xB8])  # movabsq imm64, %rax (10 bytes)
-                + struct.pack("<Q", new_addr)
-                + bytes([0xFF, 0xE0])
-            )
-
-            # Build buffer: trampoline first, then NOPs to fill the rest
-            patch_buffer = bytearray()
-            patch_buffer.extend(trampoline)
-
-            # Fill remaining space with NOPs
-            remaining_size = func_size - TRAMPOLINE_SIZE
-            patch_buffer.extend(bytes([0x90] * remaining_size))
-
-            trampoline_hex = " ".join(f"{b:02x}" for b in trampoline)
-            self.log(f"  → WriteMemory(0x{old_addr:x}, {func_size} bytes)")
-            self.log(
-                f"     Disassembly: movabsq $0x{new_addr:x}, %rax; jmp *%rax; nop×{remaining_size}"
-            )
-
-            error: Any = lldb.SBError()
-            buffer_bytes = bytes(patch_buffer)
-
-            self.process.WriteMemory(old_addr, buffer_bytes, error)
-
-            if not error.Success():
-                self.log(
-                    f"✗ Failed to write JMP for {function_name}: {error.GetCString()}"
-                )
-                return False
-
-            # Verify write succeeded (LLDB bug: deleted breakpoints can corrupt writes)
-            verify_bytes = self.process.ReadMemory(old_addr, 12, error)
-            if verify_bytes and verify_bytes[10:12] != bytes([0xFF, 0xE0]):
-                self.log(f"     ⚠ WARNING: Memory write corrupted, restart debugger")
+        written: Any = self.process.ReadMemory(old_addr, len(trampoline), error)
+        if not error.Success() or bytes(written) != trampoline:
+            self.log(f"✗ {function_name}: the jump did not read back as written")
+            return False
 
         self.patched_functions[function_name] = {
             "old_addr": old_addr,
@@ -1024,8 +1036,13 @@ class FileHotReload:
 
         self.log(f"Hot reloading: {source_path.name}")
 
+        # compile_flags holds the extra flags from the command line, if any.
+        compile_flags = self.compile_flags_for(source_path, compile_flags)
+
         # Use AST to find hotreloadable functions (most accurate)
-        ast_functions: List[str] = self.find_all_functions_in_file(source_path)
+        ast_functions: List[str] = self.find_all_functions_in_file(
+            source_path, compile_flags
+        )
 
         if not ast_functions:
             self.log("✗ No hotreloadable functions found")
@@ -1128,8 +1145,6 @@ class FileHotReload:
             original_addr = func_info.get("addr")
             original_end_addr = func_info.get("end_addr", 0)
 
-            self.log(f"  Processing {func_name} @ 0x{original_addr:x}")
-
             if not original_addr:
                 symbols = self.target.FindFunctions(func_name)
                 if symbols.GetSize() == 0:
@@ -1143,6 +1158,8 @@ class FileHotReload:
             if not original_addr:
                 continue
 
+            self.log(f"  Processing {func_name} @ 0x{original_addr:x}")
+
             addr_info: Optional[Dict[str, Optional[int]]] = (
                 self.resolve_function_address(lib_handle, func_name, content_hash)
             )
@@ -1155,16 +1172,17 @@ class FileHotReload:
                 self.log(
                     f"  Patching {func_name}: 0x{original_addr:x} → 0x{wrapper_addr:x}"
                 )
-                _FUNCTION_INFO[func_name] = {"original_addr": original_addr}
             else:
                 self.log(
                     f"  Re-patching {func_name}: 0x{original_addr:x} → 0x{wrapper_addr:x}"
                 )
 
-            self.patch_function(
+            if not self.patch_function(
                 original_addr, original_end_addr, wrapper_addr, func_name
-            )
+            ):
+                continue
 
+            _FUNCTION_INFO.setdefault(func_name, {"original_addr": original_addr})
             _FUNCTION_INFO[func_name]["current_so_handle"] = lib_handle
             _FUNCTION_INFO[func_name]["current_wrapper"] = wrapper_addr
             _FUNCTION_INFO[func_name]["line_number"] = func_info.get("line")
@@ -1212,7 +1230,10 @@ def hotreload_file(
     compile_flags: Optional[List[str]] = args[1:] if len(args) > 1 else None
 
     hr: FileHotReload = FileHotReload(debugger, result)
-    hr.hotreload_file(source_file, compile_flags)
+    try:
+        hr.hotreload_file(source_file, compile_flags)
+    except RuntimeError as e:
+        result.AppendMessage(f"✗ {e}")
 
 
 def __lldb_init_module(debugger: Any, _internal_dict: Dict[str, Any]) -> None:

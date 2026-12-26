@@ -32,9 +32,9 @@ See [examples/](examples/) for complete working demos:
 
 ## Requirements
 
-- Linux x86_64
+- Linux, x86_64 or arm64
 - LLDB
-- Clang
+- Clang (the program and the reloaded code are both built with `clang++`)
 
 ```bash
 # When building your program:
@@ -54,10 +54,10 @@ hotreload src/math.cpp -std=c++20 -I./include
 hotreload lib/utils.cpp -O2 -DDEBUG
 ```
 
-Compiler flags precedence:
-1. Explicit flags - If you pass flags on command line, they're used
-2. compile_commands.json - Automatically searches for and loads flags from compilation database
-3. Default flags - Uses `-std=c++17 -O0 -g` if no other source is found
+Where compiler flags come from:
+1. compile_commands.json - found by searching up from the current directory and from the source file's directory
+2. Default flags - `clang++ -std=c++17 -O0 -g` if no entry is found
+3. Flags on the command line are added after those, so they override
 
 ## What Works
 - Free functions (functions not inside classes) with standard return types (`int`, `float`, `double`, `void`)
