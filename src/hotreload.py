@@ -340,8 +340,8 @@ class FileHotReload:
         For such a variable X the code refers to __hrN_X, an undefined weak
         symbol, so every use goes through a pointer slot that bind_kept_data
         fills with the old address after the library is loaded. X's own
-        definition stays, used only by the file's initializer functions: they
-        construct that spare copy and leave the live object alone.
+        definition becomes a private spare copy, used only by the file's
+        initializer functions: they construct it and leave the live object alone.
         """
         lines = ir.read_text().split("\n")
         candidates: Dict[str, Tuple[bool, int]] = {}
@@ -400,12 +400,18 @@ class FileHotReload:
                 )
             definition = _GLOBAL_DEFINITION.match(line)
             if in_initializer:
-                out.append(line)
+                out.append(reference.sub(r"@\1.hr_spare", line))
             elif definition and definition.group(1) in kept:
-                # The spare copy has no debug info, so the debugger shows the live one.
-                head, _, tail = line.partition(" = ")
-                tail = re.sub(r", !dbg !\d+", "", tail)
-                out.append(head + " = " + reference.sub("@" + prefix + r"\1", tail))
+                # The spare copy is internal, or an exported name would resolve
+                # back to the live object. It has no debug info, so the debugger
+                # shows the live one.
+                body = line[definition.end() :]
+                body = re.sub(r", !dbg !\d+", "", body)
+                body = re.sub(r", comdat(\(\$[^)]*\))?", "", body)
+                out.append(
+                    f"@{definition.group(1)}.hr_spare = internal global"
+                    + reference.sub("@" + prefix + r"\1", body)
+                )
             elif definition:
                 head, _, tail = line.partition(" = ")
                 out.append(head + " = " + reference.sub("@" + prefix + r"\1", tail))
