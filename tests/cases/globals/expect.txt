@@ -1,2 +1,2 @@
-before: 2220
-after: 1310 local=1
+before: 2220 txx
+after: 3330 txxx result=43 other=7

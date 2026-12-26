@@ -56,10 +56,13 @@ for name in "${cases[@]}"; do
   )
   ran=$((ran + 1))
   ok=1
+  # expect.<system>.txt pins what a platform does differently.
+  expect="$src/expect.txt"
+  [ -e "$src/expect.$(uname -s).txt" ] && expect="$src/expect.$(uname -s).txt"
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     grep -qF -- "$line" "$work/out.txt" || { ok=0; echo "  missing: $line"; }
-  done < "$src/expect.txt"
+  done < "$expect"
   if [ $ok = 1 ]; then
     echo "PASS $name"
   else

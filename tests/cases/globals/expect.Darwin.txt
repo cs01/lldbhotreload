@@ -1,0 +1,2 @@
+before: 2220 txx
+after: 1110 tx result=41 other=7

@@ -16,6 +16,7 @@ import bisect
 import hashlib
 import json
 import os
+import re
 import shlex
 import struct
 import subprocess
@@ -34,6 +35,46 @@ LIB_PREFIX = "hotreload_"
 # point into an older one. The count only makes each library's name unique.
 _GENERATION = 0
 
+# (source file, variable's symbol name) -> (address, size) of the storage every
+# reload of that file uses for the variable.
+_DATA_HOME: Dict[Tuple[str, str], Tuple[int, int]] = {}
+
+# Executable pages near the program that hold full-size jumps, for old
+# functions too short to hold one themselves. base, size, used.
+_ISLANDS: List[Dict[str, int]] = []
+# Old function address -> its slot in an island, reused on the next reload.
+_ISLAND_SLOT: Dict[int, int] = {}
+_BRANCH_REACH = 120 * 1024 * 1024  # an arm64 "b" reaches 128 MB either way
+
+_INIT_FUNCTION_PREFIXES = ("__cxx_global_var_init", "_GLOBAL__sub_I_", "__cxx_global_array_dtor")
+_GLOBAL_DEFINITION = re.compile(r"^@([A-Za-z_$][\w$]*) = (.*?)\bglobal\b")
+_NOT_A_DEFINITION = {"external", "extern_weak", "appending", "available_externally"}
+
+
+def _elf_object_sizes(path: Path) -> Dict[str, int]:
+    """Sizes of the data symbols an ELF64 little-endian object file defines."""
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return {}
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    sections = [
+        struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)
+    ]
+    sizes: Dict[str, int] = {}
+    for section in sections:
+        if section[1] != 2:  # SHT_SYMTAB
+            continue
+        names_at = sections[section[6]][4]
+        for at in range(section[4], section[4] + section[5], 24):
+            name_at, info, _other, shndx, _value, size = struct.unpack_from("<IBBHQQ", data, at)
+            if info & 0xF != 1 or shndx == 0:  # STT_OBJECT, defined
+                continue
+            start = names_at + name_at
+            sizes[data[start : data.index(b"\0", start)].decode()] = size
+    return sizes
+
+
 _SKIPPED_PREFIXES = ("__cxx_global_var_init", "_GLOBAL__", "__cxx_global_array_dtor")
 
 
@@ -51,6 +92,8 @@ class FileHotReload:
         self.process: Any = self.target.GetProcess() if self.target.IsValid() else None
         self.cache_dir: Path = Path(tempfile.gettempdir()) / "lldb_hotreload"
         self.cache_dir.mkdir(exist_ok=True)
+        # Variables the last compile defined that had no storage in the process yet.
+        self.fresh_data: List[str] = []
 
     def log(self, message: str) -> None:
         self.result.AppendMessage(message)
@@ -144,44 +187,219 @@ class FileHotReload:
         with open(source_path, "rb") as f:
             content_hash: str = hashlib.md5(f.read()).hexdigest()[:8]
         _GENERATION += 1
-        lib_name = f"{LIB_PREFIX}{source_path.stem}_{content_hash}_{_GENERATION}"
-        obj: Path = self.cache_dir / f"{lib_name}.o"
-        lib: Path = self.cache_dir / f"{lib_name}.so"
+        base = self.cache_dir / f"{LIB_PREFIX}{source_path.stem}_{content_hash}_{_GENERATION}"
+        obj: Path = base.with_suffix(".o")
+        lib: Path = base.with_suffix(".so")
 
         env = os.environ.copy()
         env["PATH"] = env.get("PATH", "") + ":/usr/bin:/usr/local/bin"
+        cwd = command.directory if command.directory.is_dir() else None
 
-        # Compile and link separately: the build's own link flags (sanitizer
-        # runtimes, library paths) do not belong on a small shared library.
-        # Flags given on the command line come last so they override.
-        steps = [
-            [compiler, "-c", *flags, *extra_flags, "-fPIC", "-o", str(obj), str(source_path)],
-            [compiler, "-shared", "-o", str(lib), str(obj)],
-        ]
-        if self.is_darwin():
-            # The library calls back into the program; those symbols resolve at dlopen.
-            steps[1][2:2] = ["-undefined", "dynamic_lookup"]
-        for cmd in steps:
+        def run(cmd: List[str]) -> bool:
             self.log(f"  → {' '.join(cmd)}")
             try:
                 done = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    env=env,
-                    cwd=command.directory if command.directory.is_dir() else None,
+                    cmd, capture_output=True, text=True, timeout=300, env=env, cwd=cwd
                 )
             except FileNotFoundError:
                 self.log(f"✗ Compiler not found: {compiler}")
-                return None
+                return False
             except subprocess.TimeoutExpired:
                 self.log("✗ Compiler timed out")
-                return None
+                return False
             if done.returncode != 0:
                 self.log(f"✗ Compilation failed:\n{done.stderr}")
+                return False
+            return True
+
+        # Flags given on the command line come last so they override.
+        # -MMD lists the user headers the file includes, to find edited ones.
+        compile_flags = [*flags, *extra_flags, "-fPIC"]
+        objects: List[str] = [str(obj)]
+        link_flags: List[str] = []
+        self.fresh_data = []
+
+        ir: Path = base.with_suffix(".ll")
+        if self.can_keep_data(compiler, env) and run(
+            [compiler, "-S", "-emit-llvm", *compile_flags, "-MMD", "-o", str(ir), str(source_path)]
+        ):
+            # Compiled through LLVM IR so that variables which already exist in
+            # the process can be redirected to their old storage.
+            from_ir = [*compile_flags, "-Wno-unused-command-line-argument", "-Wno-override-module"]
+            plain: Path = base.with_suffix(".plain.o")
+            if not run([compiler, "-c", *from_ir, "-o", str(plain), str(ir)]):
                 return None
+            kept = self.keep_existing_data(source_path, ir, _elf_object_sizes(plain), base)
+            if kept is not None:
+                ir, shim = kept
+                shim_obj = base.with_suffix(".shim.o")
+                if not run([compiler, "-c", "-o", str(shim_obj), str(shim)]):
+                    return None
+                objects.append(str(shim_obj))
+                # The linker must leave the indirection through the GOT in place:
+                # the old storage is too far away for a direct reference.
+                link_flags.append("-Wl,--no-relax")
+            if not run([compiler, "-c", *from_ir, "-o", str(obj), str(ir)]):
+                return None
+        else:
+            if not run([compiler, "-c", *compile_flags, "-MMD", "-o", str(obj), str(source_path)]):
+                return None
+
+        # Compile and link are separate steps: the build's own link flags
+        # (sanitizer runtimes, library paths) do not belong on a small shared library.
+        if self.is_darwin():
+            # The library calls back into the program; those symbols resolve at dlopen.
+            link_flags += ["-undefined", "dynamic_lookup"]
+        if not run([compiler, "-shared", *link_flags, "-o", str(lib), *objects]):
+            return None
         return lib
+
+    # ---- keeping data ----------------------------------------------------
+
+    def can_keep_data(self, compiler: str, env: Dict[str, str]) -> bool:
+        if self.is_darwin():
+            return False
+        try:
+            out = subprocess.run(
+                [compiler, "--version"], capture_output=True, text=True, timeout=10, env=env
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if "clang" not in (out.stdout + out.stderr).lower():
+            self.log("  Not Clang: variables in the reloaded file start over")
+            return False
+        return True
+
+    def find_old_data(
+        self, source_path: Path, name: str, local: bool
+    ) -> Optional[Tuple[int, int]]:
+        """Address and size of the variable's storage in the process, if it has one."""
+        home = _DATA_HOME.get((str(source_path), name))
+        if home:
+            return home
+        scope = lldb.eSymbolContextCompUnit | getattr(lldb, "eSymbolContextVariable", 0)
+        matches: List[Tuple[int, int, Optional[str]]] = []
+        for module in self.target.module_iter():
+            if module.GetFileSpec().GetFilename().startswith(LIB_PREFIX):
+                continue
+            found = module.FindSymbols(name, lldb.eSymbolTypeData)
+            for i in range(found.GetSize()):
+                symbol = found.GetContextAtIndex(i).GetSymbol()
+                if (symbol.GetMangledName() or symbol.GetName()) != name:
+                    continue
+                start = symbol.GetStartAddress()
+                addr = start.GetLoadAddress(self.target)
+                if addr == lldb.LLDB_INVALID_ADDRESS:
+                    continue
+                size = symbol.GetEndAddress().GetFileAddress() - start.GetFileAddress()
+                unit = self.target.ResolveSymbolContextForAddress(start, scope).GetCompileUnit()
+                matches.append(
+                    (addr, size, unit.GetFileSpec().GetFilename() if unit.IsValid() else None)
+                )
+        if not local:
+            # A name with external linkage has one definition in the program.
+            return matches[0][:2] if len(matches) == 1 else None
+        # Several files can each have a static variable of the same name.
+        own = [m for m in matches if m[2] == source_path.name]
+        if len(own) == 1:
+            return own[0][:2]
+        if not own and len(matches) == 1 and matches[0][2] is None:
+            return matches[0][:2]
+        return None
+
+    def keep_existing_data(
+        self, source_path: Path, ir: Path, sizes: Dict[str, int], base: Path
+    ) -> Optional[Tuple[Path, Path]]:
+        """Rewrite the IR so variables that already exist use their old storage.
+
+        For such a variable X the code refers to __hrN_X, which the returned
+        assembly file defines as the old address. X's own definition stays,
+        used only by the file's initializer functions: they construct that
+        spare copy and leave the live object alone.
+        """
+        lines = ir.read_text().split("\n")
+        candidates: Dict[str, Tuple[bool, int]] = {}
+        for line in lines:
+            match = _GLOBAL_DEFINITION.match(line)
+            if not match:
+                continue
+            attrs = match.group(2).split()
+            if _NOT_A_DEFINITION.intersection(attrs) or "thread_local" in match.group(2):
+                continue
+            name = match.group(1)
+            if name.startswith(("_ZTV", "_ZTI", "_ZTS", "_ZTT", "__dso_handle", "llvm")):
+                continue
+            align = re.search(r", align (\d+)", line)
+            candidates[name] = (
+                "internal" in attrs or "private" in attrs,
+                int(align.group(1)) if align else 1,
+            )
+
+        kept: Dict[str, int] = {}
+        for name, (local, _align) in candidates.items():
+            if name.startswith("_ZGV"):
+                continue
+            old = self.find_old_data(source_path, name, local)
+            if old is None:
+                self.fresh_data.append(name)
+            elif name not in sizes or sizes[name] != old[1]:
+                self.log(f"  ~ {name}: its size changed, so it starts over")
+                self.fresh_data.append(name)
+            else:
+                kept[name] = old[0]
+                _DATA_HOME[(str(source_path), name)] = old
+        # A guard variable records that a function's static was initialized.
+        # It is kept exactly when its variable is.
+        for name, (local, _align) in candidates.items():
+            if name.startswith("_ZGV") and "_Z" + name[4:] in kept:
+                old = self.find_old_data(source_path, name, local)
+                if old is not None:
+                    kept[name] = old[0]
+                    _DATA_HOME[(str(source_path), name)] = old
+        if not kept:
+            return None
+        self.log(f"  Keeping {len(kept)} variable(s): {', '.join(sorted(kept))}")
+
+        prefix = f"__hr{_GENERATION}_"
+        reference = re.compile(
+            "@(" + "|".join(re.escape(n) for n in sorted(kept, key=len, reverse=True)) + r")(?![\w.$])"
+        )
+        out: List[str] = []
+        in_initializer = False
+        for line in lines:
+            if line.startswith("define "):
+                name_match = re.search(r"@([\w.$]+)\(", line)
+                in_initializer = bool(
+                    name_match and name_match.group(1).startswith(_INIT_FUNCTION_PREFIXES)
+                )
+            definition = _GLOBAL_DEFINITION.match(line)
+            if in_initializer:
+                out.append(line)
+            elif definition and definition.group(1) in kept:
+                # The spare copy has no debug info, so the debugger shows the live one.
+                head, _, tail = line.partition(" = ")
+                tail = re.sub(r", !dbg !\d+", "", tail)
+                out.append(head + " = " + reference.sub("@" + prefix + r"\1", tail))
+            elif definition:
+                head, _, tail = line.partition(" = ")
+                out.append(head + " = " + reference.sub("@" + prefix + r"\1", tail))
+            else:
+                out.append(reference.sub("@" + prefix + r"\1", line))
+            if line == "}":
+                in_initializer = False
+        for name in kept:
+            out.append(f"@{prefix}{name} = external global i8, align {candidates[name][1]}")
+
+        new_ir = base.with_suffix(".kept.ll")
+        new_ir.write_text("\n".join(out) + "\n")
+        shim = base.with_suffix(".shim.s")
+        shim.write_text(
+            "".join(
+                f".globl {prefix}{name}\n.hidden {prefix}{name}\n.set {prefix}{name}, 0x{addr:x}\n"
+                for name, addr in kept.items()
+            )
+        )
+        return (new_ir, shim)
 
     # ---- the process -----------------------------------------------------
 
@@ -198,6 +416,64 @@ class FileHotReload:
         if arch.startswith(("arm64", "aarch64")):
             # ldr x16, #8; br x16; .quad new_addr   (x16 is the call-clobbered scratch register)
             return struct.pack("<IIQ", 0x58000050, 0xD61F0200, new_addr)
+        return None
+
+    def island_slot(self, old_addr: int, slot_size: int) -> Optional[int]:
+        """16 bytes of executable memory within branch reach of old_addr."""
+        if old_addr in _ISLAND_SLOT:
+            return _ISLAND_SLOT[old_addr]
+        for island in _ISLANDS:
+            slot = island["base"] + island["used"]
+            if island["used"] + slot_size <= island["size"] and abs(slot - old_addr) < _BRANCH_REACH:
+                island["used"] += slot_size
+                _ISLAND_SLOT[old_addr] = slot
+                return slot
+        page = 16384
+        # PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON (0x1000 on macOS, 0x20 on Linux).
+        flags = 2 | (0x1000 if self.is_darwin() else 0x20)
+        megabyte = 1024 * 1024
+        for distance in (64, -64, 32, -32, 96, -96, 16, -16):
+            hint = (old_addr + distance * megabyte) & ~(page - 1)
+            if hint <= 0:
+                continue
+            base = self.evaluate(
+                f"(void*)mmap((void*)0x{hint:x}, {page}, 5, {flags}, -1, 0)"
+            ).GetValueAsUnsigned()
+            if base in (0, 0xFFFFFFFFFFFFFFFF):
+                continue
+            if abs(base - old_addr) < _BRANCH_REACH:
+                _ISLANDS.append({"base": base, "size": page, "used": slot_size})
+                _ISLAND_SLOT[old_addr] = base
+                return base
+            # The kernel put it somewhere else: give it back and try another hint.
+            self.evaluate(f"(int)munmap((void*)0x{base:x}, {page})")
+        return None
+
+    def jump_bytes(self, old: Dict[str, Any], new_addr: int) -> Optional[bytes]:
+        """What to write over the start of the old function, or None."""
+        name: str = old["name"]
+        direct: Optional[bytes] = self.trampoline(new_addr)
+        if direct is None:
+            self.log(f"✗ {name}: unsupported architecture {self.target.GetTriple()}")
+            return None
+        # old["end"] is the next symbol's start, so the size includes padding.
+        size: int = old["end"] - old["addr"]
+        if size >= len(direct):
+            return direct
+        arch: str = (self.target.GetTriple() or "").split("-")[0]
+        if arch.startswith(("arm64", "aarch64")) and size >= 4:
+            # One branch instruction fits: send it to a full jump close by.
+            slot = self.island_slot(old["addr"], len(direct))
+            if slot is not None:
+                error: Any = lldb.SBError()
+                self.process.WriteMemory(slot, direct, error)
+                if error.Success():
+                    offset = (slot - old["addr"]) >> 2
+                    return struct.pack("<I", 0x14000000 | (offset & 0x03FFFFFF))
+        # Writing a full jump anyway would overwrite the start of the next function.
+        self.log(
+            f"✗ {name}: {size} bytes, too small for a {len(direct)}-byte jump: not patched"
+        )
         return None
 
     def evaluate(self, expression: str) -> Any:
@@ -303,20 +579,12 @@ class FileHotReload:
         self, old: Dict[str, Any], new_addr: int, pcs: List[int]
     ) -> bool:
         name: str = old["name"]
-        trampoline: Optional[bytes] = self.trampoline(new_addr)
+        trampoline: Optional[bytes] = self.jump_bytes(old, new_addr)
         if trampoline is None:
-            self.log(f"✗ {name}: unsupported architecture {self.target.GetTriple()}")
             return False
 
         old_addr: int = old["addr"]
         jump_end: int = old_addr + len(trampoline)
-        if old["end"] < jump_end:
-            # Writing anyway would overwrite the start of the next function.
-            self.log(
-                f"✗ {name}: {old['end'] - old_addr} bytes, too small for a "
-                f"{len(trampoline)}-byte jump: not patched"
-            )
-            return False
 
         # Only the first bytes change, so a frame further into the old body
         # finishes on the old code. A frame that is in, or returns into, the
@@ -388,8 +656,7 @@ class FileHotReload:
 
         self.log(f"Hot reloading: {source_path.name}")
 
-        # -MMD lists the user headers the file includes, to find edited ones.
-        lib: Optional[Path] = self.compile_to_shared_lib(source_path, [*extra_flags, "-MMD"])
+        lib: Optional[Path] = self.compile_to_shared_lib(source_path, extra_flags)
         if lib is None:
             return (0, 0)
 
@@ -408,6 +675,17 @@ class FileHotReload:
         new_module: Any = self.load_shared_library(lib)
         if new_module is None:
             return (0, 0)
+
+        # A variable that is new in this reload lives in this library from now on.
+        for name in self.fresh_data:
+            found = new_module.FindSymbols(name, lldb.eSymbolTypeData)
+            for i in range(found.GetSize()):
+                symbol = found.GetContextAtIndex(i).GetSymbol()
+                start = symbol.GetStartAddress()
+                addr = start.GetLoadAddress(self.target)
+                if (symbol.GetMangledName() or symbol.GetName()) == name and addr != lldb.LLDB_INVALID_ADDRESS:
+                    size = symbol.GetEndAddress().GetFileAddress() - start.GetFileAddress()
+                    _DATA_HOME[(str(source_path), name)] = (addr, size)
 
         new_functions = self.functions_in(new_module, files)
         if not new_functions:
