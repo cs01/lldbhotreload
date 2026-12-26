@@ -24,7 +24,7 @@ Add `command script import /path/to/hotreload.py` to your `~/.lldbinit` to alway
 
 ## Requirements
 
-- Linux, x86_64 or arm64
+- Linux (x86_64 or arm64) or macOS (arm64)
 - LLDB
 - A program built with debug info, without optimization, and with its symbols exported:
 
@@ -60,13 +60,16 @@ Where compiler flags come from:
 | New helper functions added to the file | yes |
 | A function that is on the call stack | yes: the running call finishes on the old code, the next call runs the new code |
 | Reloading the same file again and again | yes |
+| Variables keep their values: globals, `static` variables, statics inside functions | yes on Linux with Clang. An object with a constructor is not constructed again. A variable the edit adds starts from its initializer |
 | Breakpoints by name or by `file:line` | yes: they move to the new code |
 
 ## What doesn't
 
 - **Changed signatures.** A function whose parameters changed is a new function. Callers in other files still call the old one until they are reloaded or rebuilt.
 - **Changed data layouts.** Adding a field to a struct does not change objects that already exist.
-- **Static data in the reloaded file.** `static` variables, including function-local ones, start over in the new code. Global variables with external linkage keep their values, but one with a constructor is constructed again when the file is reloaded.
+- **A variable whose size changed** starts over from its initializer. A changed type of the same size is not detected.
+- **Variables on macOS, or with a compiler other than Clang.** Every variable the reloaded file defines starts over in the new code.
+- **`thread_local` variables** start over.
 - **`main`**, and code the compiler inlined into other files (build with `-O0`).
 - **Header templates used only by other files.** Reload a file that uses them.
 
@@ -75,12 +78,15 @@ Where compiler flags come from:
 1. **Compile.** The file is compiled, unchanged, with the flags of your build plus `-fPIC`, and linked into a shared library.
 2. **Load.** lldb's expression evaluator calls `dlopen()` inside the stopped process.
 3. **Match.** Every function in the new library is matched by mangled name to the copies already in the process. The mangled name carries the class, namespace, parameter types and template arguments, so no source parsing is needed.
-4. **Patch.** The first bytes of each old function are overwritten with a jump to the new one:
+4. **Keep data** (Linux, Clang). The file is compiled through LLVM IR. Each variable that already exists in the process, with the same size, is replaced in the new code by a reference through a pointer slot, and after loading the slot is set to the variable's old address. The file's initializers run on a private spare copy, so live objects are left alone.
+5. **Patch.** The first bytes of each old function are overwritten with a jump to the new one:
 
 ```
 x86_64:  movabsq $new, %rax ; jmp *%rax        (12 bytes)
 arm64:   ldr x16, #8 ; br x16 ; .quad new      (16 bytes)
 ```
+
+An arm64 function shorter than 16 bytes gets a single branch to a full jump placed in a page allocated nearby.
 
 Every existing caller, vtable and stored function pointer still points at the old address and lands in the new code. Only those first bytes change, which is why a call already in progress can finish normally.
 
@@ -88,7 +94,7 @@ Libraries from earlier reloads stay loaded, and their functions are patched to j
 
 ## Tests
 
-`tests/run.sh` runs each case in `tests/cases` in a real lldb session: build, stop, edit, `hotreload`, continue, compare the program's output. CI runs it on every push.
+`tests/run.sh` runs each case in `tests/cases` in a real lldb session: build, stop, edit, `hotreload`, continue, compare the program's output. CI runs it on Linux x86_64 on every push. `expect.Darwin.txt` files pin what macOS does differently.
 
 ## Examples
 
